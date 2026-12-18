@@ -1,0 +1,31 @@
+name: tungsten-daily
+on:
+  schedule:
+    - cron: "40 7 * * *"   # UTC 07:40 = 北京时间 15:40
+  workflow_dispatch:        # 允许在 Actions 页面手动触发
+
+permissions:
+  contents: write            # 需要回写数据库和看板
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 安装依赖
+        run: pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+      - name: 抓取并生成看板
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          GAP_THRESHOLD: "0.03"
+        run: python run_all.py
+      - name: 回写数据库与看板
+        run: |
+          git config user.name  "github-actions"
+          git config user.email "actions@users.noreply.github.com"
+          git add tungsten.db index.html last_run.log
+          git commit -m "data: $(date +%F)" || echo "无变化"
+          git push
