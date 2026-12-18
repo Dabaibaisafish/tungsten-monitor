@@ -40,39 +40,41 @@ PRICE_ROWS = [
     ("70钨铁", "70钨铁", "万/吨"),
 ]
 
-def _bt_rows(bt):
-    rows = []
-    for code, name in BT_NAMES:
-        r = (bt.get(code) or {}).get(BT_H)
-        rows.append((name, r if r and r["n_active"] else None))
-    return rows
+def _fmt_bt(a):
+    if not a:
+        return "样本 0"
+    return (f"命中 {a['inside']}/{a['n']}（{a['hit_pct']:.0%}），"
+            f"方向 {a['dir_ok']}/{a['n']}（{a['dir_pct']:.0%}），"
+            f"偏差 {a['mae']:.1%}")
 
 def bt_card_lines(bt):
-    lines = [f"**区间回测**（{BT_H} 交易日 · 政策日子样本）"]
-    for name, r in _bt_rows(bt):
-        if r is None:
+    lines = [f"**区间回测**（{BT_H} 交易日 · 政策日子样本，旧口径 vs 双因子）"]
+    for code, name in BT_NAMES:
+        r = (bt.get(code) or {}).get(BT_H)
+        if not r or not r["n_active"]:
             lines.append(f"**{name}**：政策日样本不足")
-        else:
-            lines.append(
-                f"**{name}** 政策日 {r['n_active']} 个：命中 "
-                f"{r['active_inside']}/{r['n_active']}（{r['active_inside_pct']:.0%}），"
-                f"方向一致 {r['dir_ok']}/{r['dir_n']}（{r['dir_pct']:.0%}），"
-                f"实际 {r['avg_ret_active']:+.1%} / 隐含 {r['avg_implied_active']:+.1%}")
+            continue
+        lines.append(
+            f"**{name}** 政策日 {r['n_active']} 个：\n"
+            f"　旧（政策）　{_fmt_bt(r['old'])}\n"
+            f"　新（政策+钨价）{_fmt_bt(r['new'])}")
     return "\n".join(lines)
 
 def bt_plain(bt):
     parts = []
-    for name, r in _bt_rows(bt):
-        if r is None:
+    for code, name in BT_NAMES:
+        r = (bt.get(code) or {}).get(BT_H)
+        if not r or not r["n_active"]:
             parts.append(f"{name}政策日样本不足")
-        else:
-            parts.append(
-                f"{name}命中 {r['active_inside']}/{r['n_active']}、"
-                f"方向一致 {r['dir_ok']}/{r['dir_n']}")
+            continue
+        o, n = r["old"], r["new"]
+        parts.append(
+            f"{name}政策日 {r['n_active']} 个：旧口径方向 "
+            f"{o['dir_ok']}/{o['n']}，双因子 {n['dir_ok']}/{n['n']}")
     if not parts:
         return ""
     return (f"回测（{BT_H} 个交易日政策日样本）：" + "，".join(parts) +
-            "；样本偏少，且实际走势偏弱于模型隐含，仅供参考。")
+            "；样本偏少，双因子主要修正方向判断，仅供参考。")
 
 def build_card(day, d, long_, gap, fresh, m, warn, bt=None):
     fields = []
@@ -93,7 +95,7 @@ def build_card(day, d, long_, gap, fresh, m, warn, bt=None):
     n1, n2 = m.get("n1", 0), m.get("n2", 0)
     elements.append({"tag": "div", "text": {"tag": "lark_md",
         "content": f"**政策溢价** {m['premium']-1:+.1%}（一级 {n1} 条 / 二级 {n2} 条）"
-                   f"　**有效钨价** {m['eff_price']:g} 万/标吨"}})
+                   f"　**钨价动量** {m['tung_ret']:+.1%}　**有效钨价** {m['eff_price']:g} 万/标吨"}})
 
     if m["stocks"]:
         st = "\n".join(
@@ -124,10 +126,10 @@ def build_plain(d, spot, long_, gap, fresh, m, bt=None):
         parts.append(f"上游协议价 {long_:g} 万，比现货{diff}，"
                      "卖方报价偏强、成交一般，暂时看不出方向。")
     if m["stocks"]:
-        parts.append("按政策利好折算：" + "；".join(
+        parts.append("按政策与钨价动量折算：" + "；".join(
             f"{s['name']}现价 {s['price']:.2f}，弹性区间 {s['lo']:.2f}–{s['hi']:.2f}"
             for s in m["stocks"]) + "。")
-    parts.append(f"政策折算利好 {(m['premium']-1):.1%}，参考钨价 {m['eff_price']:g} 万。")
+    parts.append(f"政策折算利好 {(m['premium']-1):.1%}，钨价近 10 日动量 {m['tung_ret']:+.1%}，参考钨价 {m['eff_price']:g} 万。")
     if bt:
         bt_txt = bt_plain(bt)
         if bt_txt:

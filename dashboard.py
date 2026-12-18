@@ -2,6 +2,7 @@
 """生成单文件静态看板 index.html（无需联网、无外部 JS 依赖）。"""
 import sqlite3, datetime as dt, html
 import model as mdl
+from model import CONF
 from pathlib import Path
 
 DB = Path(__file__).with_name("tungsten.db")
@@ -178,7 +179,7 @@ def build():
                  f'<td class="{cls}">{s:+d}</td><td class="hits">{html.escape(hits or "—")}</td>'
                  f'<td>{d}</td></tr>')
 
-    # 政策联动弹性区间
+    # 政策 + 钨价动量 双因子弹性区间
     m = mdl.compute()
     target = ""
     for st in m["stocks"]:
@@ -190,7 +191,8 @@ def build():
         target = (f'<div class="grid">{target}</div>'
                   f'<p class="hint" style="margin:10px 0 0">现货中值 {m["spot"]:g} 万/标吨　'
                   f'政策溢价 {m["premium"]-1:+.1%}（一级 {m["n1"]} 条 / 二级 {m["n2"]} 条）　'
-                  f'→ 有效钨价 {m["eff_price"]:g} 万/标吨。区间为 β 低/高档对应值。</p>')
+                  f'钨价动量 {m["tung_ret"]:+.1%}（近 {CONF["tung_window"]} 日）　'
+                  f'→ 有效钨价 {m["eff_price"]:g} 万/标吨。区间 = 政策弹性 + 钨价动量弹性。</p>')
     else:
         target = '<p class="hint">行情或价格数据缺失，未能计算。</p>'
 
@@ -247,7 +249,7 @@ footer{{text-align:center;color:#aaa;font-size:11px;padding:18px}}
 <div class="grid">{cards}{gap_card}{stock_cards}</div>
 <section><h2>55% 钨精矿 现货中值走势（万元/标吨）</h2>{spark(hist)}</section>
 <section><h2>股价走势（近 1 月收盘价）</h2>{stock_html}</section>
-<section><h2>政策联动弹性区间</h2>{target}</section>
+<section><h2>政策 + 钨价动量 弹性区间</h2>{target}</section>
 <section><h2>政策信号（部委公告 + 行业政策标题）</h2>
 <p class="hint" style="margin:-4px 0 10px">{pol_note}</p>
 <table><thead><tr><th>日期</th><th>来源</th><th>标题</th><th>级别</th></tr></thead>

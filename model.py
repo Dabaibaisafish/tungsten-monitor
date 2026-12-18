@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
-"""政策联动估值：一级政策出现 → 上调基准钨价一档 → 重算政策弹性区间。
+"""双因子估值：政策溢价 + 钨价动量，共同折算股票弹性区间。
 
 逻辑：
   政策溢价 = 1 + (一级政策数×bump1 + 二级政策数×bump2)，上限 cap
+  钨价动量 = 最新现货中值 / window 日前最近中值 - 1
   有效钨价 = 现货中值 × 政策溢价
-  弹性区间 = 现价 × [1 + β_低 ×(溢价-1), 1 + β_高 ×(溢价-1)]
+  弹性区间 = 现价 × [1 + β政策低×(溢价-1) + β钨×动量,
+                      1 + β政策高×(溢价-1) + β钨×动量]
 """
 import sqlite3, datetime as dt
 import requests
@@ -13,11 +15,13 @@ from pathlib import Path
 DB = Path(__file__).with_name("tungsten.db")
 
 CONF = {
-    "window": 90,          # 只统计最近 90 天内的政策
-    "bump1": 0.03,         # 每出现 1 条一级政策，基准钨价上移 3%
-    "bump2": 0.005,        # 二级政策 0.5%
-    "cap": 0.12,           # 累计上限 12%
-    "beta": {"002378": (1.5, 2.5), "000657": (0.8, 1.5)},
+    "window": 90,          # 政策统计窗口（天）
+    "bump1": 0.03,         # 每出现 1 条一级政策，政策溢价 +3%
+    "bump2": 0.005,        # 二级政策 +0.5%
+    "cap": 0.12,           # 政策溢价累计上限 12%
+    "beta": {"002378": (1.5, 2.5), "000657": (0.8, 1.5)},      # 政策弹性（低/高）
+    "beta_tung": {"002378": 0.8, "000657": 0.5},                # 钨价动量弹性（初值，待回测校准）
+    "tung_window": 10,     # 钨价动量回看窗口（日历日）
 }
 
 def quotes():
@@ -68,6 +72,25 @@ def premium(con=None, window=None, today=None):
     p = min(CONF["cap"], n1 * CONF["bump1"] + n2 * CONF["bump2"])
     return 1 + p, n1, n2
 
+def tung_momentum(con, day=None, window=None):
+    """截至 day 的钨价动量：最新中值 / window 日前最近中值 - 1。
+
+    历史不足时退回首条；只有一条观测则返回 0。day 为 YYYY-MM-DD 字符串。
+    """
+    window = window or CONF["tung_window"]
+    day = day or dt.date.today().isoformat()
+    rows = con.execute(
+        "SELECT d, mid FROM price WHERE item='钨精矿55%' AND d<=? ORDER BY d",
+        (day,)).fetchall()
+    if len(rows) < 2:
+        return 0.0
+    latest = rows[-1][1]
+    cutoff = (dt.date.fromisoformat(day) - dt.timedelta(days=window)).isoformat()
+    past = [m for d, m in rows if d <= cutoff]
+    base = past[-1] if past else rows[0][1]
+    return latest / base - 1 if base else 0.0
+
+
 def compute():
     con = sqlite3.connect(DB)
     row = con.execute("""SELECT low,high,mid FROM price WHERE item='钨精矿55%'
@@ -75,9 +98,10 @@ def compute():
     spot = row[2] if row else 0
     prem, n1, n2 = premium(con)
     eff = spot * prem
+    rt = tung_momentum(con)
     q = quotes()
     res = {"spot": spot, "premium": prem, "n1": n1, "n2": n2,
-           "eff_price": round(eff, 2), "stocks": []}
+           "tung_ret": round(rt, 4), "eff_price": round(eff, 2), "stocks": []}
     names = {"002378": "章源钨业", "000657": "中钨高新"}
     for code, (b1, b2) in CONF["beta"].items():
         px = q.get(code)
@@ -87,8 +111,10 @@ def compute():
             px = last_price(con, code)
         if not px or not spot:
             continue
-        lo = px * (1 + b1 * (prem - 1))
-        hi = px * (1 + b2 * (prem - 1))
+        bt = CONF["beta_tung"][code]
+        shift = bt * rt                      # 钨价动量带来的同向平移
+        lo = px * (1 + b1 * (prem - 1) + shift)
+        hi = px * (1 + b2 * (prem - 1) + shift)
         res["stocks"].append({"code": code, "name": names[code], "price": px,
                               "lo": round(lo, 2), "hi": round(hi, 2),
                               "mid": round((lo + hi) / 2, 2)})
@@ -97,7 +123,7 @@ def compute():
 
 if __name__ == "__main__":
     r = compute()
-    print(f"现货中值 {r['spot']} 万/标吨　政策：一级{r['n1']}条 二级{r['n2']}条　溢价 {r['premium']-1:+.1%}")
+    print(f"现货中值 {r['spot']} 万/标吨　政策：一级{r['n1']}条 二级{r['n2']}条　溢价 {r['premium']-1:+.1%}　钨价动量 {r['tung_ret']:+.1%}")
     print(f"有效钨价 {r['eff_price']} 万/标吨")
     for s in r["stocks"]:
         print(f"  {s['name']}({s['code']}) 现价 {s['price']:.2f} → 弹性区间 {s['lo']:.2f} ~ {s['hi']:.2f}（中值 {s['mid']:.2f}）")
