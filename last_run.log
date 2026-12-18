@@ -1,4 +1,4 @@
-=== 2026-12-18 13:04:33 ===
+=== 2026-12-18 13:40:56 ===
 价格 OK 5 项
   ⚠ 今日未抓到长单价，看板沿用最近一次报价；可手工录入：python fetch_price.py --long 40.5
 新闻 OK 60 条
@@ -11,12 +11,6 @@
 估值 OK 溢价+4.5% 有效钨价37.62万
 回测 OK
 看板: /home/runner/work/tungsten-monitor/tungsten-monitor/index.html
-[推送] 422 <!DOCTYPE html>
-<html lang="en">
-  <head>
-    <meta http-equiv="Content-type" co
-[推送] 422 <!DOCTYPE html>
-<html lang="en">
-  <head>
-    <meta http-equiv="Content-type" co
+[推送] 200 0
+[推送] 200 0
 完成
