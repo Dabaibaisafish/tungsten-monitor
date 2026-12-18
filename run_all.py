@@ -1,0 +1,217 @@
+# -*- coding: utf-8 -*-
+"""一键：抓价格 → 抓新闻 → 生成看板 → 推送飞书（卡片 + 人话版）。"""
+import os, sys, datetime as dt, requests
+from pathlib import Path
+import fetch_price, fetch_news, fetch_policy, fetch_stock, model, dashboard, backtest
+
+LOG = Path(__file__).with_name("last_run.log")
+
+class Tee:
+    """同时写屏幕和 last_run.log（UTF-8，每次覆盖）。"""
+    def __init__(self, fp): self.fp = fp
+    def write(self, s):
+        sys.__stdout__.write(s); self.fp.write(s)
+    def flush(self):
+        if not sys.__stdout__.closed: sys.__stdout__.flush()
+        if not self.fp.closed: self.fp.flush()
+
+WEBHOOK = os.getenv("FEISHU_WEBHOOK", "").strip()      # 飞书群机器人地址
+THRESHOLD = float(os.getenv("GAP_THRESHOLD", "0.03"))  # 价差率告警阈值
+BT_H = 10  # 回测主推窗口：10 个交易日
+BT_NAMES = [("002378", "章源钨业"), ("000657", "中钨高新")]
+
+def send(payload):
+    """发一条消息（卡片或文本）。未配置 webhook 时只在日志里跳过。"""
+    if not WEBHOOK:
+        print("[跳过推送] 未设置 FEISHU_WEBHOOK")
+        return
+    r = requests.post(WEBHOOK, json=payload, timeout=10)
+    try:
+        print("[推送]", r.status_code, r.json().get("code"))
+    except Exception:
+        print("[推送]", r.status_code, r.text[:80])
+
+# 行情字段：品种键 → 看板标签 → 单位
+PRICE_ROWS = [
+    ("钨精矿55%", "55%精矿", "万/标吨"),
+    ("APT", "APT", "万/吨"),
+    ("钨粉", "钨粉", "万/吨"),
+    ("碳化钨粉", "碳化钨粉", "万/吨"),
+    ("70钨铁", "70钨铁", "万/吨"),
+]
+
+def _bt_rows(bt):
+    rows = []
+    for code, name in BT_NAMES:
+        r = (bt.get(code) or {}).get(BT_H)
+        rows.append((name, r if r and r["n_active"] else None))
+    return rows
+
+def bt_card_lines(bt):
+    lines = [f"**区间回测**（{BT_H} 交易日 · 政策日子样本）"]
+    for name, r in _bt_rows(bt):
+        if r is None:
+            lines.append(f"**{name}**：政策日样本不足")
+        else:
+            lines.append(
+                f"**{name}** 政策日 {r['n_active']} 个：命中 "
+                f"{r['active_inside']}/{r['n_active']}（{r['active_inside_pct']:.0%}），"
+                f"方向一致 {r['dir_ok']}/{r['dir_n']}（{r['dir_pct']:.0%}），"
+                f"实际 {r['avg_ret_active']:+.1%} / 隐含 {r['avg_implied_active']:+.1%}")
+    return "\n".join(lines)
+
+def bt_plain(bt):
+    parts = []
+    for name, r in _bt_rows(bt):
+        if r is None:
+            parts.append(f"{name}政策日样本不足")
+        else:
+            parts.append(
+                f"{name}命中 {r['active_inside']}/{r['n_active']}、"
+                f"方向一致 {r['dir_ok']}/{r['dir_n']}")
+    if not parts:
+        return ""
+    return (f"回测（{BT_H} 个交易日政策日样本）：" + "，".join(parts) +
+            "；样本偏少，且实际走势偏弱于模型隐含，仅供参考。")
+
+def build_card(day, d, long_, gap, fresh, m, warn, bt=None):
+    fields = []
+    for key, label, unit in PRICE_ROWS:
+        if key not in d:
+            continue
+        lo, hi, mid, _u = d[key]
+        fields.append({"is_short": True, "text": {"tag": "lark_md",
+            "content": f"**{label}**\n{lo:g}–{hi:g}（中值 {mid:g}，{unit}）"}})
+
+    elements = [{"tag": "div", "fields": fields}]
+
+    gap_txt = f"**长单价** {long_:g} 万/标吨　**价差率** {gap:+.1%}"
+    if warn:
+        gap_txt += "\n<font color='red'>⚠️ 报价强于成交，趋势待确认（价差 > 阈值）</font>"
+    elements.append({"tag": "div", "text": {"tag": "lark_md", "content": gap_txt}})
+
+    n1, n2 = m.get("n1", 0), m.get("n2", 0)
+    elements.append({"tag": "div", "text": {"tag": "lark_md",
+        "content": f"**政策溢价** {m['premium']-1:+.1%}（一级 {n1} 条 / 二级 {n2} 条）"
+                   f"　**有效钨价** {m['eff_price']:g} 万/标吨"}})
+
+    if m["stocks"]:
+        st = "\n".join(
+            f"**{s['name']}** {s['code']}　现价 {s['price']:.2f}　弹性区间 {s['lo']:.2f}–{s['hi']:.2f}"
+            for s in m["stocks"])
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": st}})
+
+    if bt:
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": bt_card_lines(bt)}})
+
+    if fresh:
+        elements.append({"tag": "div", "text": {"tag": "lark_md",
+            "content": "🚨 **新增钨相关政策**：" + "；".join(fresh[:3])}})
+
+    elements.append({"tag": "note", "elements": [{"tag": "plain_text",
+        "content": "规则计算记录，不构成投资建议"}]})
+
+    return {"msg_type": "interactive", "card": {
+        "header": {"title": {"tag": "plain_text", "content": f"钨价日报 {day}"},
+                   "template": "red" if warn else "blue"},
+        "elements": elements}}
+
+def build_plain(d, spot, long_, gap, fresh, m, bt=None):
+    """人话版：把规则和数字翻译成日常表述。"""
+    parts = [f"今天钨原料现货中值 {spot:g} 万/标吨。"]
+    if long_:
+        diff = f"高出 {gap:.1%}" if gap >= 0 else f"低于 {abs(gap):.1%}"
+        parts.append(f"上游协议价 {long_:g} 万，比现货{diff}，"
+                     "卖方报价偏强、成交一般，暂时看不出方向。")
+    if m["stocks"]:
+        parts.append("按政策利好折算：" + "；".join(
+            f"{s['name']}现价 {s['price']:.2f}，弹性区间 {s['lo']:.2f}–{s['hi']:.2f}"
+            for s in m["stocks"]) + "。")
+    parts.append(f"政策折算利好 {(m['premium']-1):.1%}，参考钨价 {m['eff_price']:g} 万。")
+    if bt:
+        bt_txt = bt_plain(bt)
+        if bt_txt:
+            parts.append(bt_txt)
+    if fresh:
+        parts.append("另有新政策：" + "；".join(fresh[:3]) + "。")
+    parts.append("以上为既定规则计算，不构成投资建议。")
+    return "".join(parts)
+
+def main():
+    # 1) 价格
+    try:
+        d = fetch_price.parse(fetch_price.fetch_text())
+        con = fetch_price.init(); fetch_price.save(d, con=con); con.close()
+        print("价格 OK", len(d), "项")
+        if "长单55%黑钨精矿" not in d:      # 长单价不是每天都有，缺了会让价差卡片消失
+            print("  ⚠ 今日未抓到长单价，看板沿用最近一次报价；"
+                  "可手工录入：python fetch_price.py --long 40.5")
+    except Exception as e:
+        print("价格失败:", type(e).__name__, e); d = {}
+
+    # 2) 新闻
+    try:
+        con = fetch_news.init(); total = 0
+        for p in fetch_news.PAGES:
+            total += fetch_news.save(fetch_news.parse(fetch_news.fetch(fetch_news.BASE + p)), con=con)
+        con.close(); print("新闻 OK", total, "条")
+    except Exception as e:
+        print("新闻失败:", type(e).__name__, e)
+
+    # 2.5) 政策公告
+    fresh = []
+    try:
+        n_pol, fresh = fetch_policy.collect()
+        print("政策 OK", n_pol, "条；新增一级政策", len(fresh))
+    except Exception as e:
+        print("政策失败:", type(e).__name__, e)
+
+    # 2.5) 股价日线
+    try:
+        print("股价", fetch_stock.collect(), "条")
+    except Exception as e:
+        print("股价失败:", type(e).__name__, e)
+
+    # 2.6) 政策联动估值
+    m = {"stocks": [], "premium": 1.0, "eff_price": 0, "n1": 0, "n2": 0}
+    try:
+        m = model.compute()
+        print(f"估值 OK 溢价{m['premium']-1:+.1%} 有效钨价{m['eff_price']}万")
+    except Exception as e:
+        print("估值失败:", type(e).__name__, e)
+
+    # 2.7) 弹性区间回测（历史区间 vs 未来实际收盘）
+    bt = {}
+    try:
+        bt = backtest.summary()
+        print("回测 OK")
+    except Exception as e:
+        print("回测失败:", type(e).__name__, e)
+
+    # 3) 看板
+    print("看板:", dashboard.build())
+
+    # 4) 推送：卡片 + 人话版
+    spot = d.get("钨精矿55%", (0, 0, 0, "", ""))[2]
+    long_ = d.get("长单55%黑钨精矿", (0, 0, 0, "", ""))[2]
+    if not long_:
+        con0 = fetch_price.init()
+        row = con0.execute("""SELECT mid FROM price WHERE item='长单55%黑钨精矿'
+                              ORDER BY d DESC LIMIT 1""").fetchone()
+        con0.close()
+        long_ = row[0] if row else 0
+
+    if spot and long_:
+        gap = (long_ - spot) / spot
+        warn = abs(gap) >= THRESHOLD
+        day = dt.date.today().isoformat()
+        send(build_card(day, d, long_, gap, fresh, m, warn, bt))
+        send({"msg_type": "text",
+              "content": {"text": build_plain(d, spot, long_, gap, fresh, m, bt)}})
+    print("完成")
+
+if __name__ == "__main__":
+    with LOG.open("w", encoding="utf-8") as f:
+        f.write(f"=== {dt.datetime.now():%Y-%m-%d %H:%M:%S} ===\n")
+        sys.stdout = Tee(f)
+        main()
