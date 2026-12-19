@@ -1,17 +1,23 @@
 # -*- coding: utf-8 -*-
-"""弹性区间回测：对比「政策单因子」与「政策+钨价动量双因子」两套口径。
+"""弹性区间回测：政策 + 钨价动量双因子口径，对照未来实际收盘。
 
 口径（避免未来信息，与 model.py 一致）：
   对每个交易日 t（要求 t+H 的收盘已存在）：
     1. 政策溢价 p_t：t 当天起 90 天内政策（一级 3%/条，二级 0.5%/条，封顶 12%）
     2. 钨价动量 r_t：t 当天可见现货中值，相对 10 天前最近中值的涨跌幅
-    3. 旧口径（政策单因子）：区间 = close×[1+β低·p, 1+β高·p]
-    4. 新口径（双因子）：区间 = close×[1+β低·p+β钨·r, 1+β高·p+β钨·r]
-    5. 对照 close_{t+H}：落入区间 / 低于下限 / 高于上限；方向：中值多空 vs 实际涨跌
+    3. 区间 = close×[1+β低·p+β钨·r, 1+β高·p+β钨·r]
+    4. 对照 close_{t+H}：落入区间 / 低于下限 / 高于上限；方向：中值多空 vs 实际涨跌
   样本分组：
     - 政策日（p>0）：模型真正给出方向判断的子集，主对比口径
     - 平价日（p≈0）：基准漂移对照，不计命中
   H ∈ {5, 10, 20} 个交易日；样本不足的窗口自动跳过。
+
+指标：
+  hit_pct    区间命中率：实际收盘落入弹性区间比例
+  dir_pct    方向一致率：看涨/看跌方向正确比例
+  acc_tol    价格准确数：中值与远期收盘偏差 ≤ ACC_TOL 的样本数
+  mae        中值偏差：中值 vs 远期收盘平均绝对百分比偏差（越小越准）
+  acc_mae    1 − MAE，由平均偏差换算的整体精度
 
 注意：规则模型的事后对照，样本随每日运行积累；样本少时结论不可靠。
 不构成投资建议。
@@ -23,6 +29,7 @@ from model import CONF
 DB = Path(__file__).with_name("tungsten.db")
 HORIZONS = (5, 10, 20)
 NAMES = {"002378": "章源钨业", "000657": "中钨高新"}
+ACC_TOL = 0.03  # 价格准确率容差：中值与远期收盘偏差 ≤3% 记为「价格预测准确」
 
 
 def bars(con, code):
@@ -62,16 +69,20 @@ def momentum_on(spot, day, window=None):
 
 
 def _agg(samples, key_mid, key_pos, key_dir):
-    """汇总一组样本的命中、方向、隐含收益与中值偏差。"""
+    """汇总一组样本：命中、方向、隐含收益、中值偏差与价格准确率。"""
     n = len(samples)
     if not n:
         return None
     inside = sum(s[key_pos] == "inside" for s in samples)
     dir_ok = sum(s[key_dir] for s in samples)
     implied = sum(s[key_mid] / s["close"] - 1 for s in samples) / n
-    mae = sum(abs(s[key_mid] - s["fwd"]) / s["fwd"] for s in samples) / n
+    devs = [abs(s[key_mid] / s["fwd"] - 1) for s in samples]
+    mae = sum(devs) / n
+    acc_tol = sum(d <= ACC_TOL for d in devs)
     return {"n": n, "inside": inside, "dir_ok": dir_ok,
             "implied": implied, "mae": mae,
+            "acc_tol": acc_tol, "acc_tol_pct": acc_tol / n,
+            "acc_mae": 1 - mae,
             "hit_pct": inside / n, "dir_pct": dir_ok / n}
 
 
@@ -91,26 +102,18 @@ def evaluate(con, code):
             p, _n1, _n2 = premium_on(con, d)
             rt = momentum_on(spot, d)
 
-            # 旧口径：政策单因子
-            lo0 = close * (1 + b1 * p)
-            hi0 = close * (1 + b2 * p)
-            mid0 = (lo0 + hi0) / 2
-            # 新口径：政策 + 钨价动量
             shift = bt * rt
-            lo1 = close * (1 + b1 * p + shift)
-            hi1 = close * (1 + b2 * p + shift)
-            mid1 = (lo1 + hi1) / 2
+            lo = close * (1 + b1 * p + shift)
+            hi = close * (1 + b2 * p + shift)
+            mid = (lo + hi) / 2
 
             ret = fwd / close - 1
             samples.append({
                 "d": d, "p": p, "ret": ret, "close": close, "fwd": fwd,
-                "mid0": mid0, "mid1": mid1,
-                "pos0": ("inside" if lo0 <= fwd <= hi0 else
-                         "below" if fwd < lo0 else "above"),
-                "pos1": ("inside" if lo1 <= fwd <= hi1 else
-                         "below" if fwd < lo1 else "above"),
-                "dir0": (mid0 > close) == (ret > 0),
-                "dir1": (mid1 > close) == (ret > 0),
+                "mid": mid,
+                "pos": ("inside" if lo <= fwd <= hi else
+                        "below" if fwd < lo else "above"),
+                "dir": (mid > close) == (ret > 0),
             })
 
         if not samples:
@@ -120,14 +123,10 @@ def evaluate(con, code):
         active = [s for s in samples if s["p"] > 1e-9]
         flat = [s for s in samples if s["p"] <= 1e-9]
 
-        old = _agg(active, "mid0", "pos0", "dir0")
-        new = _agg(active, "mid1", "pos1", "dir1")
-        old_all = _agg(samples, "mid0", "pos0", "dir0")
-        new_all = _agg(samples, "mid1", "pos1", "dir1")
-
         out[H] = {
             "n": len(samples), "n_active": len(active), "n_flat": len(flat),
-            "old": old, "new": new, "old_all": old_all, "new_all": new_all,
+            "agg": _agg(active, "mid", "pos", "dir"),
+            "agg_all": _agg(samples, "mid", "pos", "dir"),
             "avg_ret_active": (sum(s["ret"] for s in active) / len(active)
                                if active else None),
         }
@@ -135,25 +134,34 @@ def evaluate(con, code):
 
 
 def save_log(con, results):
-    """每日把回测快照落库（新口径），便于后续复盘样本积累。"""
+    """每日把回测快照落库，便于后续复盘样本积累。"""
     con.execute("""CREATE TABLE IF NOT EXISTS backtest_log(
         d TEXT, code TEXT, horizon INTEGER, n INTEGER, active_n INTEGER,
         active_inside_pct REAL, dir_pct REAL, avg_ret REAL, avg_implied REAL,
-        avg_ret_active REAL, PRIMARY KEY(d, code, horizon))""")
+        avg_ret_active REAL, mae REAL, acc_tol_pct REAL,
+        PRIMARY KEY(d, code, horizon))""")
+    cols = {r[1] for r in con.execute("PRAGMA table_info(backtest_log)").fetchall()}
+    for c, typ in (("mae", "REAL"), ("acc_tol_pct", "REAL")):
+        if c not in cols:
+            con.execute(f"ALTER TABLE backtest_log ADD COLUMN {c} {typ}")
     today = dt.date.today().isoformat()
     for code, res in results.items():
         for H, r in res.items():
             if not r:
                 continue
-            nw = r["new"] or {}
+            a = r["agg"] or {}
             con.execute("""INSERT OR REPLACE INTO backtest_log
-                VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (d, code, horizon, n, active_n, active_inside_pct, dir_pct,
+                 avg_ret, avg_implied, avg_ret_active, mae, acc_tol_pct)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (today, code, H, r["n"], r["n_active"],
-                 None if not nw else round(nw["hit_pct"], 4),
-                 None if not nw else round(nw["dir_pct"], 4),
+                 None if not a else round(a["hit_pct"], 4),
+                 None if not a else round(a["dir_pct"], 4),
                  None if r["avg_ret_active"] is None else round(r["avg_ret_active"], 4),
-                 None if not nw else round(nw["implied"], 4),
-                 None if r["avg_ret_active"] is None else round(r["avg_ret_active"], 4)))
+                 None if not a else round(a["implied"], 4),
+                 None if r["avg_ret_active"] is None else round(r["avg_ret_active"], 4),
+                 None if not a else round(a["mae"], 4),
+                 None if not a else round(a["acc_tol_pct"], 4)))
     con.commit()
 
 
@@ -166,12 +174,13 @@ def summary():
     return results
 
 
-def _fmt(a, tag):
+def _fmt(a):
     if not a:
-        return f"{tag} 样本 0"
-    return (f"{tag} 命中 {a['inside']}/{a['n']}（{a['hit_pct']:.0%}），"
+        return "样本 0"
+    return (f"命中 {a['inside']}/{a['n']}（{a['hit_pct']:.0%}），"
             f"方向 {a['dir_ok']}/{a['n']}（{a['dir_pct']:.0%}），"
-            f"偏差 {a['mae']:.1%}")
+            f"价格准确 {a['acc_tol']}/{a['n']}（±{ACC_TOL:.0%}，{a['acc_tol_pct']:.0%}），"
+            f"精度 {a['acc_mae']:.0%}，偏差 {a['mae']:.1%}")
 
 
 if __name__ == "__main__":
@@ -182,6 +191,4 @@ if __name__ == "__main__":
             if not r:
                 print(f"  {H:2d} 日：样本不足")
                 continue
-            print(f"  {H:2d} 日：总样本 {r['n']}（政策日 {r['n_active']} / 平价日 {r['n_flat']}）")
-            print(f"    旧口径（政策）　{_fmt(r['old'], '')}")
-            print(f"    新口径（双因子）{_fmt(r['new'], '')}")
+            print(f"  {H:2d} 日：总样本 {r['n']}（政策日 {r['n_active']} / 平价日 {r['n_flat']}）　{_fmt(r['agg'])}")

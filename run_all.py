@@ -17,7 +17,7 @@ class Tee:
 
 WEBHOOK = os.getenv("FEISHU_WEBHOOK", "").strip()      # 飞书群机器人地址
 THRESHOLD = float(os.getenv("GAP_THRESHOLD", "0.03"))  # 价差率告警阈值
-BT_H = 10  # 回测主推窗口：10 个交易日
+BT_H = model.CONF["horizon"]  # 回测主推窗口 = 弹性区间参考有效期（交易日）
 BT_NAMES = [("002378", "章源钨业"), ("000657", "中钨高新")]
 
 def send(payload):
@@ -45,19 +45,19 @@ def _fmt_bt(a):
         return "样本 0"
     return (f"命中 {a['inside']}/{a['n']}（{a['hit_pct']:.0%}），"
             f"方向 {a['dir_ok']}/{a['n']}（{a['dir_pct']:.0%}），"
+            f"价格准确 {a['acc_tol']}/{a['n']}（±3%，{a['acc_tol_pct']:.0%}），"
             f"偏差 {a['mae']:.1%}")
 
 def bt_card_lines(bt):
-    lines = [f"**区间回测**（{BT_H} 交易日 · 政策日子样本，旧口径 vs 双因子）"]
+    lines = [f"**区间回测**（{BT_H} 交易日 · 政策日子样本）"]
     for code, name in BT_NAMES:
         r = (bt.get(code) or {}).get(BT_H)
         if not r or not r["n_active"]:
             lines.append(f"**{name}**：政策日样本不足")
             continue
+        a = r["agg"]
         lines.append(
-            f"**{name}** 政策日 {r['n_active']} 个：\n"
-            f"　旧（政策）　{_fmt_bt(r['old'])}\n"
-            f"　新（政策+钨价）{_fmt_bt(r['new'])}")
+            f"**{name}** 政策日 {r['n_active']} 个：{_fmt_bt(a)}")
     return "\n".join(lines)
 
 def bt_plain(bt):
@@ -67,14 +67,28 @@ def bt_plain(bt):
         if not r or not r["n_active"]:
             parts.append(f"{name}政策日样本不足")
             continue
-        o, n = r["old"], r["new"]
+        a = r["agg"]
         parts.append(
-            f"{name}政策日 {r['n_active']} 个：旧口径方向 "
-            f"{o['dir_ok']}/{o['n']}，双因子 {n['dir_ok']}/{n['n']}")
+            f"{name}方向 {a['dir_ok']}/{a['n']}，价格准确 {a['acc_tol']}/{a['n']}（±3%）")
     if not parts:
         return ""
     return (f"回测（{BT_H} 个交易日政策日样本）：" + "，".join(parts) +
-            "；样本偏少，双因子主要修正方向判断，仅供参考。")
+            "；样本偏少，仅供参考。")
+
+def build_concise(m, bt):
+    """精简版推送：昨收 · 10 日预测中值 · 价格准确率。"""
+    lines = [f"钨价监测 · 精简版（参考有效期 {BT_H} 个交易日）"]
+    for s in m["stocks"]:
+        r = (bt.get(s["code"]) or {}).get(BT_H)
+        a = (r or {}).get("agg")
+        prev = s.get("prev") or s["price"]
+        if a:
+            acc = f"价格准确 {a['acc_tol']}/{a['n']}（{a['acc_tol_pct']:.0%}）"
+        else:
+            acc = "样本不足"
+        lines.append(
+            f"{s['name']} 昨收 {prev:.2f}｜{BT_H}日预测中值 {s['mid']:.2f}｜{acc}")
+    return "\n".join(lines)
 
 def build_card(day, d, long_, gap, fresh, m, warn, bt=None):
     fields = []
@@ -101,6 +115,7 @@ def build_card(day, d, long_, gap, fresh, m, warn, bt=None):
         st = "\n".join(
             f"**{s['name']}** {s['code']}　现价 {s['price']:.2f}　弹性区间 {s['lo']:.2f}–{s['hi']:.2f}"
             for s in m["stocks"])
+        st += f"\n<font color='gray'>参考有效期：{BT_H} 个交易日（区间每日重算）</font>"
         elements.append({"tag": "div", "text": {"tag": "lark_md", "content": st}})
 
     if bt:
@@ -126,7 +141,7 @@ def build_plain(d, spot, long_, gap, fresh, m, bt=None):
         parts.append(f"上游协议价 {long_:g} 万，比现货{diff}，"
                      "卖方报价偏强、成交一般，暂时看不出方向。")
     if m["stocks"]:
-        parts.append("按政策与钨价动量折算：" + "；".join(
+        parts.append("按政策与钨价动量折算（参考 " + str(BT_H) + " 个交易日）：" + "；".join(
             f"{s['name']}现价 {s['price']:.2f}，弹性区间 {s['lo']:.2f}–{s['hi']:.2f}"
             for s in m["stocks"]) + "。")
     parts.append(f"政策折算利好 {(m['premium']-1):.1%}，钨价近 10 日动量 {m['tung_ret']:+.1%}，参考钨价 {m['eff_price']:g} 万。")
@@ -210,6 +225,8 @@ def main():
         send(build_card(day, d, long_, gap, fresh, m, warn, bt))
         send({"msg_type": "text",
               "content": {"text": build_plain(d, spot, long_, gap, fresh, m, bt)}})
+        send({"msg_type": "text",
+              "content": {"text": build_concise(m, bt)}})
     print("完成")
 
 if __name__ == "__main__":

@@ -192,9 +192,37 @@ def build():
                   f'<p class="hint" style="margin:10px 0 0">现货中值 {m["spot"]:g} 万/标吨　'
                   f'政策溢价 {m["premium"]-1:+.1%}（一级 {m["n1"]} 条 / 二级 {m["n2"]} 条）　'
                   f'钨价动量 {m["tung_ret"]:+.1%}（近 {CONF["tung_window"]} 日）　'
-                  f'→ 有效钨价 {m["eff_price"]:g} 万/标吨。区间 = 政策弹性 + 钨价动量弹性。</p>')
+                  f'→ 有效钨价 {m["eff_price"]:g} 万/标吨。区间 = 政策弹性 + 钨价动量弹性。<br>'
+                  f'参考有效期：{CONF["horizon"]} 个交易日（区间每日重算）。</p>')
     else:
         target = '<p class="hint">行情或价格数据缺失，未能计算。</p>'
+
+    # 回测准确率（双因子口径，10 交易日政策日子样本）
+    bt_section = ""
+    try:
+        import backtest
+        con = sqlite3.connect(DB)
+        bt_res = {code: backtest.evaluate(con, code) for code in CONF["beta"]}
+        con.close()
+        BT_H = CONF["horizon"]
+        bt_cards = ""
+        for code, name in STOCK_META.items():
+            r = (bt_res.get(code) or {}).get(BT_H)
+            if not r or not r["n_active"]:
+                bt_cards += (f'<div class="card"><div class="k">{name} {code}</div>'
+                             f'<div class="u">政策日样本不足</div></div>')
+                continue
+            a = r["agg"]
+            bt_cards += (
+                f'<div class="card"><div class="k">{name} {code}</div>'
+                f'<div class="u">命中 {a["inside"]}/{a["n"]}　方向 {a["dir_ok"]}/{a["n"]}　'
+                f'价格准确 {a["acc_tol"]}/{a["n"]}（±3%）　偏差 {a["mae"]:.1%}</div></div>')
+        bt_section = (
+            f'<div class="grid">{bt_cards}</div>'
+            f'<p class="hint" style="margin:10px 0 0">回测 {BT_H} 交易日政策日子样本；'
+            f'「价格准确」= 模型中值与远期收盘偏差 ≤3%；样本偏少，仅供参考。</p>')
+    except Exception as e:
+        bt_section = f'<p class="hint">回测暂不可用：{html.escape(str(e))}</p>'
 
     # 政策信号
     pr = ""
@@ -250,6 +278,7 @@ footer{{text-align:center;color:#aaa;font-size:11px;padding:18px}}
 <section><h2>55% 钨精矿 现货中值走势（万元/标吨）</h2>{spark(hist)}</section>
 <section><h2>股价走势（近 1 月收盘价）</h2>{stock_html}</section>
 <section><h2>政策 + 钨价动量 弹性区间</h2>{target}</section>
+<section><h2>回测准确率（双因子口径）</h2>{bt_section}</section>
 <section><h2>政策信号（部委公告 + 行业政策标题）</h2>
 <p class="hint" style="margin:-4px 0 10px">{pol_note}</p>
 <table><thead><tr><th>日期</th><th>来源</th><th>标题</th><th>级别</th></tr></thead>

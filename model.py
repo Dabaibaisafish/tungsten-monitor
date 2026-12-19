@@ -22,6 +22,7 @@ CONF = {
     "beta": {"002378": (1.5, 2.5), "000657": (0.8, 1.5)},      # 政策弹性（低/高）
     "beta_tung": {"002378": 0.8, "000657": 0.5},                # 钨价动量弹性（初值，待回测校准）
     "tung_window": 10,     # 钨价动量回看窗口（日历日）
+    "horizon": 10,         # 弹性区间参考有效期（交易日）
 }
 
 def quotes():
@@ -111,11 +112,17 @@ def compute():
             px = last_price(con, code)
         if not px or not spot:
             continue
+        # 昨收：stock_daily 最近两个交易日收盘
+        drows = con.execute(
+            "SELECT close FROM stock_daily WHERE code=? ORDER BY d DESC LIMIT 2",
+            (code,)).fetchall()
+        prev = drows[1][0] if len(drows) >= 2 else None
         bt = CONF["beta_tung"][code]
         shift = bt * rt                      # 钨价动量带来的同向平移
         lo = px * (1 + b1 * (prem - 1) + shift)
         hi = px * (1 + b2 * (prem - 1) + shift)
         res["stocks"].append({"code": code, "name": names[code], "price": px,
+                              "prev": prev,
                               "lo": round(lo, 2), "hi": round(hi, 2),
                               "mid": round((lo + hi) / 2, 2)})
     con.close()
