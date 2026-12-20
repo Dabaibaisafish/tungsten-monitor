@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """生成单文件静态看板 index.html（无需联网、无外部 JS 依赖）。"""
-import sqlite3, datetime as dt, html
+import sqlite3, datetime as dt, html, json
 import model as mdl
 from model import CONF
 from pathlib import Path
@@ -65,6 +65,102 @@ def spark(hist, w=640, h=180):
                   f'{d0} ~ {d1}　区间 {lo:g} ~ {hi:g} 万元/标吨（点位为中值，非连续交易日）</p>')
 
 STOCK_META = {"002378": "章源钨业", "000657": "中钨高新"}
+
+def calc_data():
+    """给看板互动测算准备数据：每个交易日 收盘价 + 当日双因子区间。"""
+    import backtest
+    con = sqlite3.connect(DB)
+    spot = backtest.spot_series(con)
+    out = {}
+    for code in STOCK_META:
+        b1, b2 = CONF["beta"][code]
+        bt = CONF["beta_tung"][code]
+        rows = con.execute(
+            "SELECT d, close FROM stock_daily WHERE code=? ORDER BY d", (code,)).fetchall()
+        ser = []
+        for d, c in rows:
+            p, _n1, _n2 = backtest.premium_on(con, d)
+            rt = backtest.momentum_on(spot, d)
+            c = float(c)
+            lo = c * (1 + b1 * p + bt * rt)
+            hi = c * (1 + b2 * p + bt * rt)
+            ser.append({"d": d, "c": round(c, 2), "lo": round(lo, 2),
+                        "hi": round(hi, 2), "mid": round((lo + hi) / 2, 2),
+                        "p": round(p, 4)})
+        out[code] = ser
+    con.close()
+    return out
+
+def calc_block(data):
+    """互动收益测算：选股票 + 买入/卖出日期，前端直接算（纯静态，无需后端）。"""
+    js = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    opts = "".join('<option value="%s">%s %s</option>' % (c, STOCK_META[c], c)
+                   for c in data if data[c])
+    return """
+<div class="calcbar">
+  <select id="ccode">__OPTS__</select>
+  <label>买入 <input type="date" id="cbuy"></label>
+  <label>卖出 <input type="date" id="csell"></label>
+  <button id="crun" type="button">测算</button>
+</div>
+<div id="cout" class="cres hint">选好买入、卖出日期后点「测算」。按日线收盘价计算：买入日非交易日取其后首个交易日，卖出日非交易日取其前最近交易日。</div>
+<script>
+var CALC = __JSON__;
+function after(list, d){ for (var i=0;i<list.length;i++){ if(list[i].d>=d) return list[i]; } return null; }
+function before(list, d){ var r=null; for (var i=0;i<list.length;i++){ if(list[i].d<=d) r=list[i]; else break; } return r; }
+function pct(v){ return (v*100>=0?"+":"") + (v*100).toFixed(2) + "%"; }
+var selCode = document.getElementById("ccode"),
+    inBuy = document.getElementById("cbuy"),
+    inSell = document.getElementById("csell");
+function syncRange(){
+  var a = CALC[selCode.value] || [];
+  if (!a.length) return;
+  var d0 = a[0].d, d1 = a[a.length-1].d;
+  [inBuy, inSell].forEach(function(el){ el.min = d0; el.max = d1; });
+}
+selCode.onchange = syncRange;
+syncRange();
+document.getElementById("crun").onclick = function(){
+  var code = selCode.value;
+  var bd = inBuy.value, sd = inSell.value;
+  var box = document.getElementById("cout");
+  if (!bd || !sd) { box.innerHTML = "请先选择买入日和卖出日"; return; }
+  var a = CALC[code] || [];
+  if (!a.length) { box.innerHTML = "该股票暂无日线数据"; return; }
+  var b = after(a, bd), s = before(a, sd);
+  if (!b || !s || s.d < b.d) { box.innerHTML = "日期超出数据范围，或卖出日早于买入日"; return; }
+  var first = a[0].d, last = a[a.length-1].d;
+  var i0 = a.indexOf(b), i1 = a.indexOf(s), seg = [];
+  for (var i=i0;i<=i1;i++) seg.push(a[i].c);
+  var peak = seg[0], mdd = 0;
+  for (var j=0;j<seg.length;j++){ if(seg[j]>peak) peak=seg[j]; if(seg[j]/peak-1<mdd) mdd=seg[j]/peak-1; }
+  var ret = s.c/b.c - 1;
+  var days = Math.round((new Date(s.d) - new Date(b.d))/86400000);
+  var color = ret >= 0 ? "#C00000" : "#2E7D32";
+  var hiSeg = Math.max.apply(null, seg), loSeg = Math.min.apply(null, seg);
+  var rows = [];
+  if (bd < first) rows.push("买入日 " + bd + " 早于数据起点 " + first + "，按最早可得交易日 " + b.d + " 计算");
+  else if (b.d !== bd) rows.push("买入日 " + bd + " 非交易日，取其后首个交易日 " + b.d);
+  if (sd > last) rows.push("卖出日 " + sd + " 晚于最新数据 " + last + "，按最新收盘 " + s.d + " 计算");
+  else if (s.d !== sd) rows.push("卖出日 " + sd + " 非交易日，取其前最近交易日 " + s.d);
+  rows.push("<b>买入</b> " + b.d + " 收盘 " + b.c.toFixed(2));
+  rows.push("<b>卖出</b> " + s.d + " 收盘 " + s.c.toFixed(2));
+  var tail = days >= 30 ? "，年化 " + pct(Math.pow(1+ret, 365/days)-1) : "";
+  rows.push('<span style="color:' + color + ';font-weight:700;font-size:16px">' +
+            (ret>=0?"收益率 ":"损失率 ") + pct(ret) + "</span>　持有 " +
+            (i1-i0) + " 个交易日 / " + days + " 自然日" + tail);
+  rows.push("期间最高 " + hiSeg.toFixed(2) + "　最低 " + loSeg.toFixed(2) +
+            "　最大回撤 " + (mdd*100).toFixed(2) + "%");
+  var band = b.lo.toFixed(2) + "–" + b.hi.toFixed(2);
+  if (b.p <= 0.0000001) band += "（当日无政策溢价，收缩为单点）";
+  rows.push("买入日模型区间 " + band + "　中值 " + b.mid.toFixed(2));
+  rows.push("卖出价" + (s.c >= b.lo && s.c <= b.hi ? "落在" : "未落在") +
+            "买入日模型区间内，相对中值 " + pct(s.c/b.mid - 1));
+  box.innerHTML = rows.join("<br>");
+  box.className = "cres";
+};
+</script>
+""".replace("__OPTS__", opts).replace("__JSON__", js)
 
 def stock_chart(rows, code, w=520, h=180):
     """近一月收盘价折线，末点标注最新价。rows=[(日期, 收盘)] 升序。"""
@@ -224,6 +320,12 @@ def build():
     except Exception as e:
         bt_section = f'<p class="hint">回测暂不可用：{html.escape(str(e))}</p>'
 
+    # 互动收益测算
+    try:
+        calc_html = calc_block(calc_data())
+    except Exception as e:
+        calc_html = f'<p class="hint">收益测算暂不可用：{html.escape(str(e))}</p>'
+
     # 政策信号
     pr = ""
     for d, src, t, u, lv in pol:
@@ -271,6 +373,15 @@ a{{color:#2F5597;text-decoration:none}}a:hover{{text-decoration:underline}}
 .sv small{{font-weight:400;color:#9aa0a6;font-size:11px;margin-left:6px}}
 .su{{font-size:11px;color:#9aa0a6;margin-top:4px}}
 footer{{text-align:center;color:#aaa;font-size:11px;padding:18px}}
+.calcbar{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px}}
+.calcbar select,.calcbar input{{font-size:13px;padding:6px 8px;border:1px solid #dfe3e8;
+border-radius:6px;background:#fff;color:#1a1a1a}}
+.calcbar label{{font-size:12px;color:#777}}
+.calcbar button{{font-size:13px;padding:7px 16px;border:0;border-radius:6px;
+background:#1F3864;color:#fff;cursor:pointer}}
+.calcbar button:hover{{background:#2F5597}}
+.cres{{background:#fafbfc;border:1px solid #eef0f2;border-radius:8px;padding:12px 14px;
+font-size:13px;line-height:1.9}}
 </style></head><body>
 <header><h1>钨价监测看板</h1><p>数据日期 {day}　·　源：中钨在线　·　仅供个人研究参考</p></header>
 <div class="wrap">
@@ -279,6 +390,7 @@ footer{{text-align:center;color:#aaa;font-size:11px;padding:18px}}
 <section><h2>股价走势（近 1 月收盘价）</h2>{stock_html}</section>
 <section><h2>政策 + 钨价动量 弹性区间</h2>{target}</section>
 <section><h2>回测准确率（双因子口径）</h2>{bt_section}</section>
+<section><h2>收益测算（选日期直接算）</h2>{calc_html}</section>
 <section><h2>政策信号（部委公告 + 行业政策标题）</h2>
 <p class="hint" style="margin:-4px 0 10px">{pol_note}</p>
 <table><thead><tr><th>日期</th><th>来源</th><th>标题</th><th>级别</th></tr></thead>

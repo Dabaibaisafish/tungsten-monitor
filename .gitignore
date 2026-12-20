@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.pyo
+run.log
+bot.log
+*.env
+.env
+.tungsten_bot.env
+bot_daemon.sh
+bot_run_once.sh
+bringup_bot.sh

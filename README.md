@@ -15,6 +15,8 @@
 | `model.py` | **双因子估值**：政策溢价 + 钨价动量 → 有效钨价 → 章源/中钨弹性区间（参考有效期 10 个交易日） |
 | `backtest.py` | **历史回测**：按当日可见政策与钨价重放区间，对照 5/10/20 日后实际收盘，统计命中率、方向一致率、价格准确率（±3%）、MAE 偏差，快照落 `backtest_log` |
 | `ct_parse.py` | 中钨在线页面解析（2026-12 改版后结构，独立成模块便于修） |
+| `calc_return.py` | **收益测算**：输入买入/卖出日期，按收盘价算收益率或损失率（交互式或命令行） |
+| `feishu_bot.py` | **飞书互动机器人**：长连接收消息，「收益率计算」触发提示，按格式回算结果 |
 | `tungsten.db` | SQLite，表：price / news / policy / stock / stock_daily / backtest_log |
 
 ## 政策监控（新增）
@@ -77,6 +79,72 @@ python3 model.py     # 单独看估值
 2. **人话版**：完整文字说明
 3. **精简版**：只含昨收、10 日预测中值、价格准确率
 
+## 收益测算（互动）
+两种入口，算法一致，价格都用**日线收盘价**：
+```bash
+python3 calc_return.py                                          # 交互式，循环输入
+python3 calc_return.py --code 002378 --buy 2026-11-20 --sell 2026-12-18
+python3 calc_return.py --code all --buy 2026-11-20 --sell 2026-12-18 --save
+```
+取价规则：买入日非交易日 → 取其后首个交易日收盘；卖出日非交易日 → 取其前最近交易日收盘。
+输出：收益率/损失率、持有交易日与自然日、年化（≥30 天才显示）、期间最高最低、最大回撤，
+以及买入日模型弹性区间、卖出价是否落在区间内、相对中值偏差。`--save` 落 `trade_log` 表。
+
+看板上同一功能在「收益测算（选日期直接算）」区块：选股票 + 两个日期，点「测算」，纯前端计算，手机也能用。
+
+## 飞书互动机器人
+群里或单聊 @机器人 发「收益率计算」，机器人回格式提示；再按格式发一行，机器人回计算结果。
+自定义机器人（webhook）只能单向推送，所以要收消息必须用**企业自建应用 + 长连接**，无需公网 IP、无需内网穿透。
+
+> 注意：应用必须建在**企业/团队租户**下。个人（豆包个人）租户的自建应用无法换取
+> `tenant_access_token`（接口返回 21001 Access denied due to platform policy），
+> 长连接握手即使成功也收不到事件、调不了回复接口；应用不能跨租户迁移，只能在新租户重建。
+
+一次性准备（飞书开放平台 open.feishu.cn）：
+1. 在团队/企业租户下创建**企业自建应用**（如「钨价助手」）→ 添加应用能力 → **机器人**
+2. 权限管理开通（应用身份，tenant）：
+   - `im:message:send_as_bot`（以应用身份发消息）
+   - `im:message.group_at_msg:readonly`（读取群内 @机器人 消息）
+   - `im:message.p2p_msg:readonly`（读取单聊消息）
+3. 事件与回调 → 订阅方式选 **使用长连接接收事件** → 添加事件 **im.message.receive_v1**
+4. 创建版本并发布（自己建的团队应用可免审自动通过）
+5. 凭证与基础信息里复制 App ID / App Secret，只放环境变量，不写进代码、不贴群里
+
+本地运行：
+```bash
+pip install lark-oapi
+setx FEISHU_APP_ID "cli_xxxxxxxx"          # Windows；macOS/Linux 用 export
+setx FEISHU_APP_SECRET "xxxxxxxx"
+python feishu_bot.py                        # 常驻，Ctrl+C 退出
+python feishu_bot.py --selftest             # 只测解析，不联网
+python feishu_bot.py --once "章源钨业 2026-11-20 2026-12-18"
+```
+支持写法：`章源钨业 / 002378 / 中钨高新 / 000657 / 全部` + 两个日期，
+日期可写 `2026-11-20`、`2026/11/20`、`20261120`、`11-20`（补当年）；
+也可以一条说完「收益率计算 002378 2026-11-20 2026-12-18」。
+
+### 常驻部署（云主机常开）
+长连接进程需要常驻；本机关机/休眠就收不到消息。方案 B：放一台常开的 Linux 云主机，
+凭证放在仓库外的 env 文件（`chmod 600`），用守护进程拉起，崩溃后自动重启：
+
+```bash
+# ~/.tungsten_bot.env（不入库）
+FEISHU_APP_ID=cli_xxxxxxxx
+FEISHU_APP_SECRET=xxxxxxxx
+
+# 守护脚本要点：source env → 清空可能继承的外网代理 → 循环跑 python3 -u feishu_bot.py，
+# 退出后 sleep 10 重启；有 supervisor 的机器可注册一个 autorestart=true 的 program 托管同一脚本
+```
+注意：
+- 直连 `open.feishu.cn` / `msg-frontier.feishu.cn`，不要走外网代理；若进程环境带了代理且
+  `no_proxy` 不含 `.feishu.cn`，bootstrap 会报 `ProxyError 404`，脚本内需清空 `http_proxy/https_proxy/...`。
+- 读取的是部署目录下的 `tungsten.db`；云主机上没有定时抓日线时，可用 Actions 的每日任务
+  把最新 `tungsten.db` 回写仓库，部署侧按需同步。
+- 若宿主机/容器被重建，常驻进程与 supervisor 配置会随之丢失，代码、env、数据库在持久化目录保留；
+  重建后在项目目录执行一次 `bash bringup_bot.sh` 即可重新拉起（自动恢复 SDK、注册 supervisor 托管；
+  supervisor 不可用时退化为 setsid 守护循环）。注意：沙箱容器若定时回收，本方案不能保证 7×24 不断线，
+  长期常驻建议放到一台常开的独立 VPS。
+
 ## 快速开始
 ```bash
 pip install -r requirements.txt
@@ -109,7 +177,7 @@ python3 run_all.py
 **C. GitHub Pages**：Settings → Pages → Deploy from branch → 分支 main、目录 / (root)。
 注意：私有仓库 Pages 需要 Pro；代码不含密钥，公开仓库也可以，但 webhook 必须只放 Secret。
 
-**C. 云函数**：阿里云函数计算 / 腾讯云 SCF，20 行包装 `main()` 即可，配定时触发器。
+**D. 云函数**：阿里云函数计算 / 腾讯云 SCF，20 行包装 `main()` 即可，配定时触发器。
 
 ## 看板部署（想让手机随时打开）
 - **GitHub Pages**：仓库 Settings → Pages → 选分支根目录，`index.html` 直接有公网地址。
