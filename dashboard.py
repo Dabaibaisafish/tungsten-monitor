@@ -213,21 +213,52 @@ def bank_section(con):
     chart = _bank_chart(series) if series else ''
     note = ('<p class="hint" style="margin:10px 0 0">'
             '银行股不用钨价动量、也不用钨政策溢价——两者与银行盈利无因果关系。'
-            '这里给的是「估值位置 + 波动率区间」，不是方向预测。<br>'
-            '<b>为什么不做方向预测</b>：在 2022-10 至 2026-12 的 958 个交易日上，'
+            '这里给的是估值位置、波动率区间，以及上方那个打了折扣的方向倾向。<br>'
+            '<b>方向预测能做到什么程度</b>：在 2022-10 至 2026-12 的 958 个交易日上，'
             '自身动量（20/60 日）、相对沪深300 超额动量（20/60 日）、股息率历史分位，'
             '这四类因子的方向命中率全部低于「永远猜涨」的基础概率（54%~63%），'
             '包括改用超额收益做目标之后仍然如此。'
             '位置（距 60 日高点回撤）作符号规则会退化成「永远猜跌」，只能分档看：'
             '深度回调后 20 日上涨占比高于贴新高时约 4 个百分点，但独立事件只有几个，'
-            '不足以当预测用，只作状态标注。<br>'
+            '不足以单独当预测用，只作状态标注。<br>'
+            '所以上面那行方向倾向是「三票打平 + 用该档历史胜率校准」的产物，'
+            '强度上限约 3~8 个百分点，用来排序可以，用来下重注不行；每天记一条，'
+            '20 个交易日后可结算真实命中。<br>'
             '<b>股息率</b> = 近一年已除权派息合计（最多计最近两期，避开半年派改制的跨期重叠）÷ 收盘价；'
             '波动率用中位数估计，避开除息造成的 4%~6% 断层'
             '（新浪日线未复权，故不提供收益率测算）。</p>')
     rate_line = _rate_env(con)
-    rate_html = (f'<p class="hint" style="margin:10px 0 0"><b>{rate_line}</b></p>'
-                 if rate_line else '')
-    return f'<div class="grid">{"".join(cards)}</div>{rate_html}{note}{chart}'
+    # 方向倾向：一行一只，只给「偏多 / 中性」，不新增图表
+    dir_html = ""
+    try:
+        import bank_direction as bdr
+        ds = bdr.today(con)
+        if ds:
+            rows = []
+            for code, o in ds.items():
+                hr = f'{o["hist_rate"]:.1%}' if o["hist_rate"] is not None else "—"
+                bs = f'{o["base_rate"]:.1%}' if o["base_rate"] else "—"
+                tag = ('<b style="color:#c0392b">偏多</b>' if o["lean"] == "偏多"
+                       else ('<b style="color:#2e7d32">偏空</b>' if o["lean"] == "偏空"
+                             else '<b>中性</b>'))
+                rows.append(
+                    f'<div style="margin:4px 0">{o["name"]} {code} {o["px"]:.2f} → {tag}'
+                    f'<span style="color:#666">（票面 位置{o["v"][0]:+d} 利率{o["v"][1]:+d} '
+                    f'动量{o["v"][2]:+d}；该档历史 {bdr.H} 日上涨 {hr} vs 基础 {bs}，'
+                    f'n={o["hist_n"]}）</span></div>')
+            dir_html = ('<div style="margin:12px 0 0;padding:10px 12px;background:#fafafa;'
+                        'border-left:3px solid #ccc;font-size:13px">'
+                        f'<div style="margin-bottom:6px"><b>方向倾向（{bdr.H} 个交易日，弱信号）</b>'
+                        f'{("　" + rate_line) if rate_line else ""}</div>'
+                        + "".join(rows) +
+                        '<div style="color:#888;margin-top:6px">'
+                        '倾向由「票面方向 + 该档历史条件胜率」校准：条件胜率与基础概率'
+                        '差距不足 3 个百分点记中性。样本期内「偏空」票实际多以上涨收场，'
+                        '故不单独输出看跌结论。</div></div>')
+    except Exception as e:
+        dir_html = ''
+        print("[银行方向] 跳过:", type(e).__name__, e)
+    return f'<div class="grid">{"".join(cards)}</div>{dir_html}{note}{chart}'
 
 
 def _bank_chart(series, w=760, h=200):

@@ -235,6 +235,13 @@ def main():
     except Exception as e:
         print("影子日志失败:", type(e).__name__, e)
 
+    # 2.9) 银行方向倾向：记今日一条（同日覆盖），20 个交易日后可结算
+    try:
+        import bank_direction
+        print("银行方向日志", bank_direction.log_today(), "条")
+    except Exception as e:
+        print("银行方向日志失败:", type(e).__name__, e)
+
     # 3) 看板
     print("看板:", dashboard.build())
 
