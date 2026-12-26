@@ -19,6 +19,14 @@ PATTERNS = [
 ]
 LONG_ORDER = r"55%黑钨精矿\s*(\d+(?:\.\d+)?)\s*万元/标吨"
 
+# 65% 国标一级钨精矿：往期稿件与部分日报用「65%黑钨精矿价格报 X 万元/标吨」，
+# 单价或区间都出现过，所以区间部分设为可选。历史回填（backfill_tungsten.py）
+# 用的就是这一口径，日常也一并抓，才能让序列持续向前延伸。
+OPT_PATTERNS = [
+    ("黑钨精矿65%", r"65%\s*黑钨精矿[\s\S]{0,30}?(\d+(?:\.\d+)?)(?:\s*[-–~至]\s*(\d+(?:\.\d+)?))?\s*万元/标吨"),
+    ("白钨精矿65%", r"65%\s*白钨精矿[\s\S]{0,30}?(\d+(?:\.\d+)?)(?:\s*[-–~至]\s*(\d+(?:\.\d+)?))?\s*万元/标吨"),
+]
+
 def init(db=DB):
     con = sqlite3.connect(db)
     con.execute("""CREATE TABLE IF NOT EXISTS price(
@@ -41,6 +49,12 @@ def parse(html):
         if m:
             lo, hi = float(m.group(1)), float(m.group(2))
             out[name] = (lo, hi, round((lo + hi) / 2, 2), unit)
+    for name, pat in OPT_PATTERNS:
+        m = re.search(pat, txt)
+        if m:
+            lo = float(m.group(1))
+            hi = float(m.group(2)) if m.group(2) else lo
+            out[name] = (min(lo, hi), max(lo, hi), round((lo + hi) / 2, 2), "万元/标吨")
     m = re.search(LONG_ORDER, txt)
     if m:
         v = float(m.group(1))

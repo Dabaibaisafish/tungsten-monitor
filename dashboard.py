@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """生成单文件静态看板 index.html（无需联网、无外部 JS 依赖）。"""
-import sqlite3, datetime as dt, html, json
+import sqlite3, datetime as dt, html, json, math
 import model as mdl
 from model import CONF
 from pathlib import Path
@@ -65,6 +65,187 @@ def spark(hist, w=640, h=180):
                   f'{d0} ~ {d1}　区间 {lo:g} ~ {hi:g} 万元/标吨（点位为中值，非连续交易日）</p>')
 
 STOCK_META = {"002378": "章源钨业", "000657": "中钨高新"}
+# 银行股：与钨价/钨政策无因果关系，因此不进入上面任何双因子计算，
+# 单独一节只给「行情 + 波动率区间」，避免把钨价动量硬套到银行上。
+BANKS = {"601398": "工商银行", "601288": "农业银行"}
+BANK_K = 1.15          # 与股票区间同一标定，只借用宽度系数，不借用因子
+
+
+def _robust_sigma(closes, win=20):
+    """稳健波动率：1.4826 × 20 日 |日收益| 的中位数。
+
+    银行为高股息品种，每年除息会有一次 4%~6% 的断层（新浪日线未复权）。
+    用普通标准差会被这一天抬高近一半，20 个交易日的区间跟着虚宽；
+    中位数对单个离群点不敏感，能避开除息造成的假波动。
+    """
+    n = len(closes)
+    if n < win + 1:
+        return None
+    rs = [abs(closes[i] / closes[i - 1] - 1) for i in range(n - win, n)]
+    rs.sort()
+    return 1.4826 * rs[len(rs) // 2]
+
+
+def _bank_stats(con, code, bench_close):
+    """算银行股的估值位置与分档统计（H=20 远期上涨占比）。"""
+    rows = con.execute(
+        "SELECT d, close FROM stock_daily WHERE code=? ORDER BY d", (code,)).fetchall()
+    if len(rows) < 300:
+        return None
+    dates = [d for d, _ in rows]
+    closes = [float(c) for _, c in rows]
+    try:
+        div = con.execute(
+            "SELECT ex_date, per_share FROM dividend WHERE code=? ORDER BY ex_date",
+            (code,)).fetchall()
+    except sqlite3.OperationalError:
+        div = []
+    dy = []
+    for d, c in zip(dates, closes):
+        day = dt.date.fromisoformat(d)
+        recent = [v for ex, v in div
+                  if 0 <= (day - dt.date.fromisoformat(ex)).days <= 365]
+        # 银行 2025 年起改半年派，跨期会让近一年里落进 3 期、把股息率抬高近一半；
+        # 一年最多算两期（最近两期），改制前后都不会出现重复计息。
+        acc = sum(recent[-2:])
+        dy.append(acc / c if c else 0.0)
+    H = 20
+    bins = [(-9, -0.12, "深度回调"), (-0.12, -0.08, "明显回调"),
+            (-0.08, -0.04, "小幅回调"), (-0.04, -0.01, "接近高点"),
+            (-0.01, 9, "创新高附近")]
+    stats = {lab: {"n": 0, "up": 0} for _, _, lab in bins}
+    tot = [0, 0]
+    idx = {d: i for i, d in enumerate(dates)}
+    for i, d in enumerate(dates):
+        if i < 60 or i + H >= len(dates):
+            continue
+        dd = closes[i] / max(closes[i - 59:i + 1]) - 1
+        fwd = closes[i + H] / closes[i] - 1
+        tot[0] += 1
+        tot[1] += fwd > 0
+        for lo, hi, lab in bins:
+            if lo <= dd < hi:
+                stats[lab]["n"] += 1
+                stats[lab]["up"] += fwd > 0
+                break
+    cur_dd = closes[-1] / max(closes[-60:]) - 1
+    cur_lab = next((lab for lo, hi, lab in bins if lo <= cur_dd < hi), "接近高点")
+    win = [v for v in dy[-250:] if v > 0]
+    cur_dy = dy[-1]
+    pct = (sum(1 for v in win if v < cur_dy) / len(win)) if win else None
+    bench = bench_close.get(dates[-1])
+    rel60 = None
+    if bench and i >= 60:
+        b0 = bench_close.get(dates[-61])
+        if b0:
+            rel60 = (closes[-1] / closes[-61] - 1) - (bench / b0 - 1)
+    return {"dy": cur_dy, "dy_pct": pct, "dd": cur_dd, "lab": cur_lab,
+            "stats": stats, "base": (tot[1] / tot[0]) if tot[0] else None,
+            "rel60": rel60}
+
+
+def bank_section(con):
+    H = CONF["horizon"]
+    try:
+        bench_close = dict(con.execute(
+            "SELECT d, close FROM stock_daily WHERE code='000300'").fetchall())
+    except sqlite3.OperationalError:
+        bench_close = {}
+    cards, series = [], {}
+    for code, name in BANKS.items():
+        rows = con.execute(
+            "SELECT d, close FROM stock_daily WHERE code=? ORDER BY d", (code,)).fetchall()
+        if len(rows) < 25:
+            cards.append(f'<div class="card"><div class="k">{name} {code}</div>'
+                         f'<div class="u">数据不足（{len(rows)} 个交易日）</div></div>')
+            continue
+        closes = [float(c) for _, c in rows]
+        px, prev = closes[-1], closes[-2]
+        sig = _robust_sigma(closes)
+        half = max(BANK_K * sig * math.sqrt(H), 0.02) if sig else 0.02
+        st = _bank_stats(con, code, bench_close)
+        extra = ""
+        if st:
+            b = (st["stats"][st["lab"]] or {})
+            n_b, up_b = b.get("n", 0), b.get("up", 0)
+            rate = f'{up_b / n_b:.0%}' if n_b else "—"
+            base = f'{st["base"]:.0%}' if st["base"] else "—"
+            pct = f'{st["dy_pct"]:.0%}' if st["dy_pct"] is not None else "—"
+            rel = f'{st["rel60"]:+.1%}' if st["rel60"] is not None else "—"
+            r60 = closes[-1] / closes[-61] - 1 if len(closes) > 60 else None
+            _b1, _b0 = bench_close.get(rows[-1][0]), bench_close.get(rows[-61][0])
+            b60 = (_b1 / _b0 - 1) if _b1 and _b0 else None
+            abs60 = (f'{r60:+.1%}（沪深300 {b60:+.1%}）　' if r60 is not None and b60 is not None else '')
+            extra = (f'股息率 {st["dy"]:.2%}（近 250 日 {pct} 分位）<br>'
+                     f'60日 {abs60}超额 {rel}<br>'
+                     f'位置：<b>{st["lab"]}</b>（距 60 日高点 {st["dd"]:+.1%}）　'
+                     f'该档历史 20 日上涨 {rate}（n={n_b}，基础 {base}）<br>')
+        cards.append(
+            f'<div class="card"><div class="k">{name} {code}</div>'
+            f'<div class="v">{px:.2f}</div>'
+            f'<div class="u">昨收 {prev:.2f}　日涨跌 {px / prev - 1:+.2%}　'
+            f'20日波动率 {sig:.2%}<br>{extra}'
+            f'{H}日区间 {px * (1 - half):.2f}–{px * (1 + half):.2f}（±{half:.1%}）</div></div>')
+        series[code] = rows[-120:]
+
+    chart = _bank_chart(series) if series else ''
+    note = ('<p class="hint" style="margin:10px 0 0">'
+            '银行股不用钨价动量、也不用钨政策溢价——两者与银行盈利无因果关系。'
+            '这里给的是「估值位置 + 波动率区间」，不是方向预测。<br>'
+            '<b>为什么不做方向预测</b>：在 2022-10 至 2026-12 的 958 个交易日上，'
+            '自身动量（20/60 日）、相对沪深300 超额动量（20/60 日）、股息率历史分位，'
+            '这四类因子的方向命中率全部低于「永远猜涨」的基础概率（54%~63%），'
+            '包括改用超额收益做目标之后仍然如此。'
+            '位置（距 60 日高点回撤）作符号规则会退化成「永远猜跌」，只能分档看：'
+            '深度回调后 20 日上涨占比高于贴新高时约 4 个百分点，但独立事件只有几个，'
+            '不足以当预测用，只作状态标注。<br>'
+            '<b>股息率</b> = 近一年已除权派息合计（最多计最近两期，避开半年派改制的跨期重叠）÷ 收盘价；'
+            '波动率用中位数估计，避开除息造成的 4%~6% 断层'
+            '（新浪日线未复权，故不提供收益率测算）。</p>')
+    return f'<div class="grid">{"".join(cards)}</div>{note}{chart}'
+
+
+def _bank_chart(series, w=760, h=200):
+    """两只银行股归一化走势（起点=100），横轴按真实交易日等距。"""
+    codes = list(series)
+    if not codes:
+        return ''
+    n = min(len(series[c]) for c in codes)
+    if n < 2:
+        return ''
+    data = {c: [float(v) for _, v in series[c]][-n:] for c in codes}
+    dates = [d for d, _ in series[codes[0]]][-n:]
+    norm = {c: [v / data[c][0] * 100 for v in data[c]] for c in codes}
+    allv = [v for c in codes for v in norm[c]]
+    lo, hi = min(allv), max(allv)
+    pad = (hi - lo) * 0.12 or 1
+    ylo, yhi = lo - pad, hi + pad
+    x0, x1, y0, y1 = 46, w - 30, 14, h - 34
+    def X(i): return x0 + (x1 - x0) * i / (n - 1)
+    def Y(v): return y1 - (y1 - y0) * (v - ylo) / (yhi - ylo)
+    colors = ["#C00000", "#2F5597"]
+    grid = ""
+    for k in range(4):
+        v = ylo + (yhi - ylo) * k / 3
+        y = Y(v)
+        grid += (f'<line x1="{x0}" y1="{y:.1f}" x2="{x1}" y2="{y:.1f}" '
+                 f'stroke="#eee" stroke-width="1"/>'
+                 f'<text x="{x0-6}" y="{y+4:.1f}" font-size="10" fill="#999" '
+                 f'text-anchor="end">{v:.0f}</text>')
+    lines, legend = "", ""
+    for i, c in enumerate(codes):
+        pts = " ".join(f"{X(j):.1f},{Y(v):.1f}" for j, v in enumerate(norm[c]))
+        lines += (f'<polyline points="{pts}" fill="none" stroke="{colors[i % 2]}" '
+                  f'stroke-width="2"/>')
+        legend += (f'<text x="{x0 + 150 + i * 150}" y="18" font-size="11" '
+                   f'fill="{colors[i % 2]}" font-weight="700">'
+                   f'{BANKS.get(c, c)} {norm[c][-1] - 100:+.1f}%</text>')
+    xlab = (f'<text x="{x0}" y="{h - 8}" font-size="10" fill="#999">{dates[0]}</text>'
+            f'<text x="{x1}" y="{h - 8}" font-size="10" fill="#999" '
+            f'text-anchor="end">{dates[-1]}</text>')
+    return (f'<svg viewBox="0 0 {w} {h}" width="100%" height="{h}" '
+            f'style="display:block;margin-top:8px">{grid}{lines}{legend}{xlab}</svg>')
+
 
 def calc_data():
     """给看板互动测算准备数据：每个交易日 收盘价 + 当日双因子区间。"""
@@ -80,7 +261,7 @@ def calc_data():
         ser = []
         for d, c in rows:
             p, _n1, _n2 = backtest.premium_on(con, d)
-            rt = backtest.momentum_on(spot, d)
+            rt = backtest.momentum_at(con, d)
             c = float(c)
             lo = c * (1 + b1 * p + bt * rt)
             hi = c * (1 + b2 * p + bt * rt)
@@ -212,6 +393,27 @@ def signal(gap, spot):
     if r > 0:     return "基本贴合", "#2E7D32"
     return "现货强于长单，趋势确认", "#1B5E20"
 
+def _series_note(m):
+    """把序列口径写清楚：动量来自哪条序列、接缝在哪、β 是多少、有没有剔除脏点。"""
+    try:
+        import tungsten_series as ts
+        from pathlib import Path as _P
+        con = sqlite3.connect(_P(__file__).with_name("tungsten.db"))
+        _lab, _pts, diag = ts.pick(con)
+        con.close()
+    except Exception:
+        return ""
+    if not diag or diag.get("mode") != "splice":
+        return ""
+    gap = diag.get("seam_gap")
+    b = CONF["beta_tung"]
+    d65 = (diag.get("d65") or {}).get("raw", 0) - (diag.get("d65") or {}).get("after_ratio", 0)
+    return (f'动量源：65% 黑钨精矿（旧口径，至 {diag["cut"]} 前）+ 55% 钨精矿（现口径）'
+            f'拼接，共 {diag["n"]} 个观测；接缝价差 {gap:+.1%}；'
+            f'已剔除 65% 序列 {d65} 个抽取异常点。'
+            f'β：章源 {b["002378"]:.2f} / 中钨 {b["000657"]:.2f}。')
+
+
 def build():
     price, news, hist, pol, last1, sd = load()
     day = hist[-1][0] if hist else dt.date.today().isoformat()
@@ -264,9 +466,17 @@ def build():
                         f'<div class="v">{last:.2f}</div>'
                         f'<div class="u">昨收 {prev:.2f}　'
                         f'<span style="color:{c}">{"▲" if day_chg>=0 else "▼"} {day_chg:+.2%}</span></div></div>')
-        stock_charts += stock_chart(ser, code)
+        # 股价图只画最近 120 个交易日：回填 4 年后全量画会变成一条密线，且 HTML 撑到 160KB
+        stock_charts += stock_chart(ser[-120:], code)
     stock_html = (f'<div class="sgrid">{stock_charts}</div>' if stock_charts
                   else '<p class="hint">尚无股价数据，运行 python fetch_stock.py 后刷新</p>')
+
+    try:
+        _bc = sqlite3.connect(DB)
+        bank_html = bank_section(_bc)
+        _bc.close()
+    except Exception as e:
+        bank_html = '<p class="hint">银行股数据缺失：%s</p>' % type(e).__name__
 
     rows = ""
     for t, u, s, hits, d in news:
@@ -289,7 +499,8 @@ def build():
                   f'政策溢价 {m["premium"]-1:+.1%}（一级 {m["n1"]} 条 / 二级 {m["n2"]} 条）　'
                   f'钨价动量 {m["tung_ret"]:+.1%}（近 {CONF["tung_window"]} 日）　'
                   f'→ 有效钨价 {m["eff_price"]:g} 万/标吨。区间 = 政策弹性 + 钨价动量弹性。<br>'
-                  f'参考有效期：{CONF["horizon"]} 个交易日（区间每日重算）。</p>')
+                  f'参考有效期：{CONF["horizon"]} 个交易日（区间每日重算）。<br>'
+                  f'{_series_note(m)}</p>')
     else:
         target = '<p class="hint">行情或价格数据缺失，未能计算。</p>'
 
@@ -309,14 +520,31 @@ def build():
                              f'<div class="u">政策日样本不足</div></div>')
                 continue
             a = r["agg"]
+            cmp_txt = backtest._fmt_compare(r["base"], r["adapt"])
+            cmp_line = (f'<div class="u" style="color:#888;font-size:12px;margin-top:4px">{cmp_txt}</div>'
+                        if cmp_txt else "")
+            # 全样本行：4 年 1000+ 样本，平价日动量≈0 时模型等价于「直接用昨收」，
+            # 所以在统计上是这个模型能力的真实下限，最值得看。
+            aa = r.get("agg_all")
+            all_line = ""
+            if aa and aa["n"] >= 100:
+                all_line = (f'<div class="u" style="color:#444;font-size:12px;margin-top:6px">'
+                            f'全样本 n={aa["n"]}（4 年，含平价日）：命中 {aa["hit_pct"]:.1%}　'
+                            f'方向 {aa["dir_pct"]:.0%}　偏差 {aa["mae"]:.1%}　'
+                            f'±3% 准 {aa["acc_tol_pct"]:.0%}</div>')
             bt_cards += (
                 f'<div class="card"><div class="k">{name} {code}</div>'
                 f'<div class="u">命中 {a["inside"]}/{a["n"]}　方向 {a["dir_ok"]}/{a["n"]}　'
-                f'价格准确 {a["acc_tol"]}/{a["n"]}（±3%）　偏差 {a["mae"]:.1%}</div></div>')
+                f'价格准确 {a["acc_tol"]}/{a["n"]}（±3%）　偏差 {a["mae"]:.1%}</div>'
+                f'{all_line}{cmp_line}</div>')
         bt_section = (
             f'<div class="grid">{bt_cards}</div>'
             f'<p class="hint" style="margin:10px 0 0">回测 {BT_H} 交易日政策日子样本；'
-            f'「价格准确」= 模型中值与远期收盘偏差 ≤3%；样本偏少，仅供参考。</p>')
+            f'「价格准确」= 模型中值与远期收盘偏差 ≤3%。'
+            f'政策日样本只有十几条，单独看统计意义很弱；'
+            f'<b>全样本行（4 年 1000+ 条）才是可靠的参照</b>——平价日动量≈0，模型等价于「直接用昨收」，'
+            f'所以那一行反映的是模型能力的真实下限。'
+            f'波动率区间 K=1.15 由 4 年样本标定，命中率需与平均半宽一起看。</p>')
     except Exception as e:
         bt_section = f'<p class="hint">回测暂不可用：{html.escape(str(e))}</p>'
 
@@ -387,7 +615,8 @@ font-size:13px;line-height:1.9}}
 <div class="wrap">
 <div class="grid">{cards}{gap_card}{stock_cards}</div>
 <section><h2>55% 钨精矿 现货中值走势（万元/标吨）</h2>{spark(hist)}</section>
-<section><h2>股价走势（近 1 月收盘价）</h2>{stock_html}</section>
+<section><h2>股价走势（近 120 个交易日，回测用 4 年数据）</h2>{stock_html}</section>
+<section><h2>银行股（601398 / 601288）· 独立口径，不用钨价因子</h2>{bank_html}</section>
 <section><h2>政策 + 钨价动量 弹性区间</h2>{target}</section>
 <section><h2>回测准确率（双因子口径）</h2>{bt_section}</section>
 <section><h2>收益测算（选日期直接算）</h2>{calc_html}</section>

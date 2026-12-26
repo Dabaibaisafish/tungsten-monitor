@@ -10,6 +10,7 @@
 """
 import sqlite3, datetime as dt
 import requests
+import tungsten_series as ts
 from pathlib import Path
 
 DB = Path(__file__).with_name("tungsten.db")
@@ -20,7 +21,10 @@ CONF = {
     "bump2": 0.005,        # 二级政策 +0.5%
     "cap": 0.12,           # 政策溢价累计上限 12%
     "beta": {"002378": (1.5, 2.5), "000657": (0.8, 1.5)},      # 政策弹性（低/高）
-    "beta_tung": {"002378": 0.8, "000657": 0.5},                # 钨价动量弹性（初值，待回测校准）
+    # 钨价动量弹性：2026-12-24 在 65%(旧)+55%(新) 拼接序列（147 个观测）上重标。
+    # 原值 0.8/0.5 是拍的，实测 β 0.8 会让 H=10 的 MAE 从 15.0% 恶化到 16.9%。
+    # 回归 β：章源 0.23 / 中钨 0.14；MAE 在 β=0.1~0.3 平坦，故取 0.20/0.15。
+    "beta_tung": {"002378": 0.20, "000657": 0.15},
     "tung_window": 10,     # 钨价动量回看窗口（日历日）
     "horizon": 10,         # 弹性区间参考有效期（交易日）
 }
@@ -73,35 +77,37 @@ def premium(con=None, window=None, today=None):
     p = min(CONF["cap"], n1 * CONF["bump1"] + n2 * CONF["bump2"])
     return 1 + p, n1, n2
 
-def tung_momentum(con, day=None, window=None):
-    """截至 day 的钨价动量：最新中值 / window 日前最近中值 - 1。
+def spot_source(con, day=None):
+    """返回 (品种名, 清洗后序列, 诊断)。65% 优先；断更超过 14 天自动降级 55%。"""
+    d = dt.date.fromisoformat(day) if day else None
+    item, pts, info = ts.pick(con, d)
+    return item, pts, info
 
-    历史不足时退回首条；只有一条观测则返回 0。day 为 YYYY-MM-DD 字符串。
+
+def tung_momentum(con, day=None, window=None):
+    """截至 day 的钨价动量。
+
+    口径：在「当日可用的最新序列」内部计算 最新值/window 日前最近值 - 1，
+    并截断到 ±25%。始终不跨品种取比值，避免 65% 与 55% 混算。
     """
     window = window or CONF["tung_window"]
     day = day or dt.date.today().isoformat()
-    rows = con.execute(
-        "SELECT d, mid FROM price WHERE item='钨精矿55%' AND d<=? ORDER BY d",
-        (day,)).fetchall()
-    if len(rows) < 2:
-        return 0.0
-    latest = rows[-1][1]
-    cutoff = (dt.date.fromisoformat(day) - dt.timedelta(days=window)).isoformat()
-    past = [m for d, m in rows if d <= cutoff]
-    base = past[-1] if past else rows[0][1]
-    return latest / base - 1 if base else 0.0
+    _item, pts, _info = spot_source(con, day)
+    return ts.momentum(pts, day, window)
 
 
 def compute():
     con = sqlite3.connect(DB)
-    row = con.execute("""SELECT low,high,mid FROM price WHERE item='钨精矿55%'
-                         ORDER BY d DESC LIMIT 1""").fetchone()
-    spot = row[2] if row else 0
+    item, pts, info = spot_source(con)
+    spot = pts[-1][1] if pts else 0
+    spot_day = pts[-1][0] if pts else None
     prem, n1, n2 = premium(con)
     eff = spot * prem
     rt = tung_momentum(con)
     q = quotes()
-    res = {"spot": spot, "premium": prem, "n1": n1, "n2": n2,
+    res = {"spot": spot, "spot_item": item, "spot_day": spot_day,
+           "spot_age": (info.get(item) or {}).get("age"),
+           "premium": prem, "n1": n1, "n2": n2,
            "tung_ret": round(rt, 4), "eff_price": round(eff, 2), "stocks": []}
     names = {"002378": "章源钨业", "000657": "中钨高新"}
     for code, (b1, b2) in CONF["beta"].items():

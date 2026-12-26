@@ -3,6 +3,7 @@
 import os, sys, datetime as dt, requests
 from pathlib import Path
 import fetch_price, fetch_news, fetch_policy, fetch_stock, model, dashboard, backtest
+import fetch_dividend
 
 LOG = Path(__file__).with_name("last_run.log")
 
@@ -166,6 +167,22 @@ def main():
     except Exception as e:
         print("价格失败:", type(e).__name__, e); d = {}
 
+    # 1.5) 历史价格自愈：仓库里只有几十天行情时（换机器、数据库被重置），
+    #      动量和回测都需要长历史，这里自动补一次，失败不影响主流程。
+    try:
+        _con = fetch_price.init()
+        _n = _con.execute(
+            "SELECT COUNT(*) FROM price WHERE item IN ('钨精矿55%','黑钨精矿65%')").fetchone()[0]
+        _con.close()
+        if _n < 80:
+            print(f"历史价格仅 {_n} 条，触发历史回补（backfill_tungsten）…")
+            import backfill_tungsten
+            backfill_tungsten.main()
+        else:
+            print("历史价格", _n, "条，无需回补")
+    except Exception as e:
+        print("历史回补跳过:", type(e).__name__, e)
+
     # 2) 新闻
     try:
         con = fetch_news.init(); total = 0
@@ -189,6 +206,12 @@ def main():
     except Exception as e:
         print("股价失败:", type(e).__name__, e)
 
+    # 2.55) 分红（银行股息率用；一年最多变两次，抓失败不影响主流程）
+    try:
+        print("分红", fetch_dividend.collect(), "条")
+    except Exception as e:
+        print("分红失败:", type(e).__name__, e)
+
     # 2.6) 政策联动估值
     m = {"stocks": [], "premium": 1.0, "eff_price": 0, "n1": 0, "n2": 0}
     try:
@@ -204,6 +227,13 @@ def main():
         print("回测 OK")
     except Exception as e:
         print("回测失败:", type(e).__name__, e)
+
+    # 2.8) 前瞻影子测试：同日记录「含政策 C」与「去政策 A」，到期结算
+    try:
+        import shadow_live
+        print("影子日志", shadow_live.log_today(), "条")
+    except Exception as e:
+        print("影子日志失败:", type(e).__name__, e)
 
     # 3) 看板
     print("看板:", dashboard.build())

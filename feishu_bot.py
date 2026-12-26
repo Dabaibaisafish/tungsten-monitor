@@ -245,6 +245,14 @@ def run_bot():
 
     handler = (lark.EventDispatcherHandler.builder("", "")
                .register_p2_im_message_receive_v1(on_message).build())
+    # 每日日跑 + 前瞻影子记录（15:55，周一至周五）。失败不影响机器人收消息。
+    try:
+        import shadow_live
+        shadow_live.start_scheduler(15, 55)
+        print("[shadow] 每日 15:55 定时记录已启动")
+    except Exception as e:
+        print("[shadow] 调度未启动:", type(e).__name__, e)
+
     print("钨价助手已上线（长连接）。在飞书里发「收益率计算」试试。Ctrl+C 退出。")
     lark.ws.Client(APP_ID, APP_SECRET, event_handler=handler,
                    log_level=lark.LogLevel.INFO).start()
