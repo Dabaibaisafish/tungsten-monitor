@@ -144,6 +144,28 @@ def _bank_stats(con, code, bench_close):
             "rel60": rel60}
 
 
+def _rate_env(con):
+    """利率环境：用十年国债ETF 净值涨跌作代理（债价↑=利率↓=偏松）。
+    只给方向与近段涨跌，不反推收益率水平；数据不足时返回空串。"""
+    rows = con.execute(
+        "SELECT close FROM stock_daily WHERE code='511260' ORDER BY d").fetchall()
+    if len(rows) < 21:
+        return ""
+    c = [float(x[0]) for x in rows]
+    m20 = c[-1] / c[-21] - 1
+    m60 = c[-1] / c[-61] - 1 if len(c) > 60 else None
+    if m20 > 0.005:
+        tag = "偏松（债价上行）"
+    elif m20 < -0.005:
+        tag = "偏紧（债价下行）"
+    else:
+        tag = "中性"
+    s = f"利率环境（十年国债ETF 代理，非收益率水平）：20日 {m20:+.1%}"
+    if m60 is not None:
+        s += f" / 60日 {m60:+.1%}"
+    return s + f" → {tag}"
+
+
 def bank_section(con):
     H = CONF["horizon"]
     try:
@@ -202,7 +224,10 @@ def bank_section(con):
             '<b>股息率</b> = 近一年已除权派息合计（最多计最近两期，避开半年派改制的跨期重叠）÷ 收盘价；'
             '波动率用中位数估计，避开除息造成的 4%~6% 断层'
             '（新浪日线未复权，故不提供收益率测算）。</p>')
-    return f'<div class="grid">{"".join(cards)}</div>{note}{chart}'
+    rate_line = _rate_env(con)
+    rate_html = (f'<p class="hint" style="margin:10px 0 0"><b>{rate_line}</b></p>'
+                 if rate_line else '')
+    return f'<div class="grid">{"".join(cards)}</div>{rate_html}{note}{chart}'
 
 
 def _bank_chart(series, w=760, h=200):
